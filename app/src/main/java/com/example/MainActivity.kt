@@ -241,6 +241,7 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         wasStoppedBeforeNextIntent = true
         com.example.util.AppForegroundTracker.isFocusLockInForeground = false
+        (application as? FocusApplication)?.backupManager?.syncIfChangedOnAppBackground()
     }
 }
 

@@ -5,8 +5,8 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
-import android.widget.Toast
 import androidx.room.withTransaction
 import com.example.data.local.FocusDatabase
 import com.example.data.local.entity.AppGroup
@@ -28,10 +28,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -41,10 +43,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 class BackupManager(
     private val context: Context,
@@ -84,6 +90,9 @@ class BackupManager(
     @Volatile
     private var lastUploadedJsonHash: Int = 0
 
+    @Volatile
+    private var lastPassiveSyncElapsedMs: Long = 0L
+
     private val isRestoringFromCloud = AtomicBoolean(false)
 
     private val _restoreVersion = MutableStateFlow(0L)
@@ -96,8 +105,16 @@ class BackupManager(
     val lastSyncErrorFlow: StateFlow<String?> = _lastSyncErrorFlow.asStateFlow()
 
     companion object {
-        private const val TAG = "BackupManager"
+        private const val TAG = "FocusLockBackup"
         private const val BACKUP_VERSION = 7
+        const val CLOUD_FORMAT_VERSION = 2
+        const val MAX_CLOUD_PAYLOAD_BYTES = 900_000
+        const val DEFAULT_CLOUD_HISTORY_DAYS = 14
+        const val DEFAULT_MAX_INTERCEPT_ENTRIES = 500
+        const val AUTO_BACKUP_DEBOUNCE_MS = 2_000L
+        const val PASSIVE_SYNC_MIN_INTERVAL_MS = 30L * 60L * 1000L // 30 minutes
+        private val DATE_REGEX = Regex("\\d{4}-\\d{2}-\\d{2}")
+
         const val FIRESTORE_USER_BACKUPS_COLLECTION = "user_backups"
         const val FIRESTORE_MODULES_SUBCOLLECTION = "backup_modules"
         const val DOC_METADATA = "metadata"
@@ -146,7 +163,6 @@ class BackupManager(
             "user_preferences_sync",
             "focus_emergency_breaks",
             "focus_killswitch_prefs",
-            "intercept_tracker_prefs",
             "focus_lock_prefs"
         )
 
@@ -160,6 +176,166 @@ class BackupManager(
             if (fileName.startsWith("androidx.")) return false
             if (fileName.contains("WebView", ignoreCase = true)) return false
             return true
+        }
+
+        /**
+         * Determines whether a SharedPreferences file should be included in the Firestore cloud backup.
+         * Excludes ephemeral clock-heartbeat files and local notification rotation logs.
+         */
+        fun shouldIncludePrefFileInCloudBackup(fileName: String): Boolean {
+            if (!shouldIncludePrefFile(fileName)) return false
+            if (fileName == "focus_time_integrity_prefs") return false
+            if (fileName == "time_integrity_prefs") return false
+            if (fileName == "focus_notification_messages") return false
+            return true
+        }
+
+        /**
+         * Excludes ephemeral clock anchors, debug logs, icon caches, and sync metadata from cloud payloads.
+         */
+        fun shouldExcludePrefKeyFromCloudBackup(key: String): Boolean {
+            val lower = key.lowercase()
+            return lower.startsWith("anchor_") ||
+                lower.contains("elapsed") ||
+                lower.contains("boot_count") ||
+                lower.contains("clock_drift") ||
+                lower == "last_recorded_true_time" ||
+                lower == "tamper_detected_flag" ||
+                lower.startsWith("last_tick") ||
+                lower.startsWith("last_sync") ||
+                lower.startsWith("sync_") ||
+                lower == "last_cloud_backup_time" ||
+                lower == "last_device_admin_launch_timestamp" ||
+                lower.contains("debug_log") ||
+                lower.contains("raw_log") ||
+                lower.contains("icon_cache") ||
+                lower.contains("iconbase64")
+        }
+
+        /**
+         * Returns true for high-frequency background keys that must NEVER trigger an immediate
+         * Firestore upload inside SharedPreferences.OnSharedPreferenceChangeListener.
+         */
+        fun shouldIgnorePreferenceKeyForImmediateSync(key: String): Boolean {
+            val lower = key.lowercase()
+            return shouldExcludePrefKeyFromCloudBackup(key) ||
+                lower.contains("uptime") ||
+                lower.contains("session_start") ||
+                lower == "signed_in_google_email" ||
+                lower == "connected_gmail_account" ||
+                lower == "last_notified_date" ||
+                lower.startsWith("accessibility_") ||
+                lower.startsWith("temp_") ||
+                lower.startsWith("polling_") ||
+                lower.startsWith("screen_time_poll") ||
+                lower.startsWith("daily_dwell_") ||
+                lower.startsWith("dwell_day_") ||
+                lower.startsWith("app_keys_") ||
+                lower.startsWith("content_keys_") ||
+                lower.startsWith("total_20") ||
+                lower.startsWith("app_20") ||
+                lower.startsWith("content_20")
+        }
+
+        fun computeCutoffDateString(todayDateStr: String, maxHistoryDays: Int): String? {
+            if (maxHistoryDays <= 0) return null
+            return try {
+                java.time.LocalDate.parse(todayDateStr)
+                    .minusDays((maxHistoryDays - 1).toLong())
+                    .toString()
+            } catch (_: Exception) {
+                todayDateStr
+            }
+        }
+
+        /**
+         * Prunes intercept_tracker_prefs entries to only the most recent [cutoffDateStr] window
+         * and caps the total entry count to [maxEntries] (most recent dates prioritized).
+         */
+        fun pruneInterceptPrefsMap(
+            entries: Map<String, Any>,
+            cutoffDateStr: String?,
+            maxEntries: Int
+        ): Map<String, Any> {
+            if (cutoffDateStr == null || maxEntries <= 0 || entries.isEmpty()) return emptyMap()
+            val datedEntries = entries.entries.mapNotNull { entry ->
+                val date = DATE_REGEX.find(entry.key)?.value ?: return@mapNotNull null
+                if (date < cutoffDateStr) return@mapNotNull null
+                val isMeta = entry.key.startsWith("total_") ||
+                    entry.key.startsWith("app_keys_") ||
+                    entry.key.startsWith("content_keys_")
+                Triple(entry, date, isMeta)
+            }
+            val sorted = datedEntries.sortedWith(
+                compareByDescending<Triple<Map.Entry<String, Any>, String, Boolean>> { it.second }
+                    .thenByDescending { it.third }
+                    .thenBy { it.first.key }
+            )
+            val result = LinkedHashMap<String, Any>(minOf(sorted.size, maxEntries))
+            for (item in sorted.take(maxEntries)) {
+                result[item.first.key] = item.first.value
+            }
+            return result
+        }
+
+        /**
+         * Prunes historical_dwell_cache entries to only dates >= [cutoffDateStr].
+         */
+        fun pruneDwellCacheMap(
+            entries: Map<String, Any>,
+            cutoffDateStr: String?
+        ): Map<String, Any> {
+            if (cutoffDateStr == null || entries.isEmpty()) return emptyMap()
+            val result = LinkedHashMap<String, Any>()
+            for ((k, v) in entries) {
+                val date = DATE_REGEX.find(k)?.value ?: continue
+                if (date >= cutoffDateStr) {
+                    result[k] = v
+                }
+            }
+            return result
+        }
+
+        /**
+         * Compresses a JSON string using GZIPOutputStream + Base64 encoding for compact Firestore storage.
+         */
+        fun compressPayload(plainJson: String): String {
+            val baos = ByteArrayOutputStream()
+            GZIPOutputStream(baos).use { gzip ->
+                gzip.write(plainJson.toByteArray(Charsets.UTF_8))
+            }
+            return java.util.Base64.getEncoder().encodeToString(baos.toByteArray())
+        }
+
+        /**
+         * Decompresses a Base64-encoded GZIP payload back into its original UTF-8 JSON string.
+         */
+        fun decompressPayload(compressedBase64: String): String {
+            val compressedBytes = java.util.Base64.getMimeDecoder().decode(compressedBase64)
+            GZIPInputStream(ByteArrayInputStream(compressedBytes)).use { gzip ->
+                return gzip.readBytes().toString(Charsets.UTF_8)
+            }
+        }
+
+        /**
+         * Extracts the backup JSON string from either a v2 compressed Firestore document
+         * (`compressedPayload`) or a legacy uncompressed document (`vaultJson`).
+         */
+        fun extractCloudJsonFromDocument(data: Map<String, Any?>): String? {
+            val compressedPayload = data["compressedPayload"] as? String
+            if (!compressedPayload.isNullOrBlank()) {
+                val decompressed = runCatching { decompressPayload(compressedPayload) }
+                    .onFailure { e -> Log.e(TAG, "Failed to decompress compressedPayload", e) }
+                    .getOrNull()
+                if (!decompressed.isNullOrBlank()) {
+                    return decompressed
+                }
+            }
+            val vaultJson = data["vaultJson"] as? String
+            if (!vaultJson.isNullOrBlank()) {
+                return vaultJson
+            }
+            return null
         }
 
         fun getAppSigningSha1(context: Context): String {
@@ -338,22 +514,30 @@ class BackupManager(
     }
 
     /**
-     * Watches Room database tables and SharedPreferences files and triggers an immediate (0ms)
-     * non-cancellable cloud backup whenever any rule or setting changes after restore completes.
+     * Watches Room rule definitions and user-controlled SharedPreferences files, triggering a
+     * debounced (2000ms on Dispatchers.IO) cloud backup ONLY when user rules or settings change.
+     * Volatile background counters (usedMinutesToday, currentSessionUsedMs, lastSessionExitTimestamp,
+     * cooldownEndTimestamp) are intentionally projected out so background monitoring never spams Firestore.
      */
     private fun startAutoCloudSyncObservers() {
         autoSyncObserverJob?.cancel()
         autoSyncObserverJob = backupScope.launch {
             launch {
-                val roomFlow = combine(
+                val roomRuleFlow = combine(
                     dao.getAllBlockedApps(),
                     dao.getAllScreenTimeLimits(),
                     dao.getAllGroups(),
                     dao.getAllGroupApps(),
                     dao.getAllBlockedWebsites()
-                ) { a, b, c, d, e ->
-                    "${a.hashCode()}_${b.hashCode()}_${c.hashCode()}_${d.hashCode()}_${e.hashCode()}"
-                }
+                ) { blockedApps, limits, groups, groupApps, websites ->
+                    val limitsSignature = limits.map {
+                        "${it.packageName}:${it.dailyLimitMinutes}:${it.sessionLimitSeconds}:${it.cooldownSeconds}"
+                    }
+                    val groupsSignature = groups.map {
+                        "${it.id}:${it.name}:${it.budgetEnabled}:${it.dailyBudgetMinutes}:${it.scheduleEnabled}:${it.scheduleStart}:${it.scheduleEnd}:${it.daysOfWeek.sorted()}:${it.sessionLimitEnabled}:${it.sessionLimitSeconds}:${it.cooldownSeconds}"
+                    }
+                    "${blockedApps.hashCode()}_${limitsSignature.hashCode()}_${groupsSignature.hashCode()}_${groupApps.hashCode()}_${websites.hashCode()}"
+                }.distinctUntilChanged()
 
                 val prefFlow = combine(
                     preferencesRepository.baseThemeMode,
@@ -363,10 +547,10 @@ class BackupManager(
                     preferencesRepository.isInvincibleModeEnabled
                 ) { t, p, m, c, i ->
                     "${t.name}_${p.name}_${m}_${c}_$i"
-                }
+                }.distinctUntilChanged()
 
                 combine(
-                    roomFlow,
+                    roomRuleFlow,
                     dao.getAllBlockedKeywords(),
                     prefFlow,
                     preferencesRepository.reclaimedCommitment,
@@ -374,10 +558,11 @@ class BackupManager(
                 ) { r, k, p, rc, cp ->
                     "${r}_${k.hashCode()}_${p}_${rc.hashCode()}_${cp.hashCode()}"
                 }
+                    .distinctUntilChanged()
                     .drop(1)
                     .collect {
                         if (!isRestoreCompletedForCurrentSession || isRestoringFromCloud.get()) return@collect
-                        uploadToCloudImmediate()
+                        scheduleDebouncedAutoBackup(delayMs = AUTO_BACKUP_DEBOUNCE_MS)
                     }
             }
 
@@ -395,12 +580,18 @@ class BackupManager(
             root.remove("updatedAt")
             root.optJSONObject("preferences")?.let { prefs ->
                 prefs.remove("last_cloud_backup_time")
+                prefs.remove("last_device_admin_launch_timestamp")
             }
-            root.optJSONObject("preferencesVault")?.let { vault ->
-                vault.remove("time_integrity_prefs")
-                vault.remove("focus_notification_messages")
-                vault.remove("historical_dwell_cache")
-                vault.optJSONObject("user_preferences_sync")?.remove("last_cloud_backup_time")
+            listOf("preferencesVault", "sharedPreferencesVault", "sharedPreferences").forEach { vaultKey ->
+                root.optJSONObject(vaultKey)?.let { vault ->
+                    vault.remove("time_integrity_prefs")
+                    vault.remove("focus_time_integrity_prefs")
+                    vault.remove("focus_notification_messages")
+                    vault.optJSONObject("user_preferences_sync")?.let { syncObj ->
+                        syncObj.remove("last_cloud_backup_time")
+                        syncObj.remove("last_device_admin_launch_timestamp")
+                    }
+                }
             }
             root.toString().hashCode()
         } catch (_: Exception) {
@@ -413,29 +604,17 @@ class BackupManager(
         synchronized(sharedPrefsListenerHolder) {
             sharedPrefsListenerHolder.clear()
             for (fileName in filesToWatch) {
-                if (!shouldIncludePrefFile(fileName)) continue
+                if (!shouldIncludePrefFileInCloudBackup(fileName)) continue
                 val sp = context.getSharedPreferences(fileName, Context.MODE_PRIVATE)
                 val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
                     if (key == null) return@OnSharedPreferenceChangeListener
-                    val lowerKey = key.lowercase()
-                    if (lowerKey.contains("anchor_") ||
-                        lowerKey.contains("boot_count") ||
-                        lowerKey.contains("clock_drift") ||
-                        lowerKey.contains("last_tick") ||
-                        lowerKey.contains("session_start") ||
-                        lowerKey.contains("last_sync") ||
-                        lowerKey.contains("sync_") ||
-                        lowerKey == "last_cloud_backup_time" ||
-                        lowerKey == "signed_in_google_email" ||
-                        lowerKey == "connected_gmail_account" ||
-                        lowerKey == "last_notified_date"
-                    ) {
+                    if (shouldIgnorePreferenceKeyForImmediateSync(key)) {
                         return@OnSharedPreferenceChangeListener
                     }
                     if (!isRestoreCompletedForCurrentSession || isRestoringFromCloud.get()) {
                         return@OnSharedPreferenceChangeListener
                     }
-                    uploadToCloudImmediate()
+                    scheduleDebouncedAutoBackup(delayMs = AUTO_BACKUP_DEBOUNCE_MS)
                 }
                 sp.registerOnSharedPreferenceChangeListener(listener)
                 sharedPrefsListenerHolder.add(listener)
@@ -483,47 +662,106 @@ class BackupManager(
         }
     }
 
-    /**
-     * Immediate (0ms delay) non-cancellable cloud upload.
-     * Runs inside `CoroutineScope(SupervisorJob() + Dispatchers.IO).launch(NonCancellable)`
-     * so closing the screen, swiping the app away, or navigating away immediately after adding
-     * a rule never cancels the Firestore upload.
-     */
-    fun uploadToCloudImmediate(isExplicitUserRuleChange: Boolean = false) {
-        debouncedSyncJob?.cancel()
-        debouncedSyncJob = backupScope.launch(NonCancellable) {
-            if (!isRestoreCompletedForCurrentSession || isRestoringFromCloud.get()) {
-                Log.d(TAG, "uploadToCloudImmediate blocked: restore not completed yet or restore in progress")
-                return@launch
-            }
-            if (isExplicitUserRuleChange) {
-                val currentRuleCount = getLocalUserRuleCountSync()
-                hasUserExplicitlyDeletedLastRuleAfterRestore = (currentRuleCount == 0)
-            }
-            val metaPrefs = context.getSharedPreferences(AUTH_SESSION_META_PREFS, Context.MODE_PRIVATE)
-            val email = preferencesRepository.getConnectedGmailAccountSync()?.trim()?.lowercase()
+    private fun resolveActiveCloudEmail(): String? {
+        val metaPrefs = context.getSharedPreferences(AUTH_SESSION_META_PREFS, Context.MODE_PRIVATE)
+        return preferencesRepository.getConnectedGmailAccountSync()?.trim()?.lowercase()
+            ?.takeIf { it.isNotBlank() }
+            ?: metaPrefs.getString(KEY_ACTIVE_GMAIL_EMAIL, null)?.trim()?.lowercase()
                 ?.takeIf { it.isNotBlank() }
-                ?: metaPrefs.getString(KEY_ACTIVE_GMAIL_EMAIL, null)?.trim()?.lowercase()
-                    ?.takeIf { it.isNotBlank() }
-            if (!email.isNullOrBlank()) {
-                syncToCloudDirect(email, isManual = false)
+    }
+
+    private fun currentElapsedMs(): Long {
+        return try {
+            SystemClock.elapsedRealtime()
+        } catch (_: Throwable) {
+            System.currentTimeMillis()
+        }
+    }
+
+    /**
+     * Debounced (2000ms default) cloud backup on Dispatchers.IO for genuine user rule/setting changes.
+     * Once the debounce window elapses, the upload runs inside NonCancellable so navigating away
+     * never aborts an in-flight Firestore write.
+     */
+    fun scheduleDebouncedAutoBackup(
+        delayMs: Long = AUTO_BACKUP_DEBOUNCE_MS,
+        isExplicitUserRuleChange: Boolean = false
+    ) {
+        debouncedSyncJob?.cancel()
+        debouncedSyncJob = backupScope.launch {
+            if (delayMs > 0L) {
+                delay(delayMs)
+            }
+            withContext(NonCancellable) {
+                if (!isRestoreCompletedForCurrentSession || isRestoringFromCloud.get()) {
+                    Log.d(TAG, "Auto-backup skipped: restore not completed yet or restore in progress")
+                    return@withContext
+                }
+                if (isExplicitUserRuleChange) {
+                    val currentRuleCount = getLocalUserRuleCountSync()
+                    hasUserExplicitlyDeletedLastRuleAfterRestore = (currentRuleCount == 0)
+                }
+                val email = resolveActiveCloudEmail()
+                if (!email.isNullOrBlank()) {
+                    syncToCloudDirect(email, isManual = false)
+                }
             }
         }
     }
 
     /**
-     * Backwards-compatible entry points that now execute with 0ms delay and NonCancellable safety.
+     * User-initiated rule/setting change sync entry point (debounced by 2000ms on Dispatchers.IO).
      */
-    fun scheduleDebouncedAutoBackup(delayMs: Long = 0L) {
-        uploadToCloudImmediate()
+    fun uploadToCloudImmediate(isExplicitUserRuleChange: Boolean = false) {
+        scheduleDebouncedAutoBackup(
+            delayMs = AUTO_BACKUP_DEBOUNCE_MS,
+            isExplicitUserRuleChange = isExplicitUserRuleChange
+        )
     }
 
     fun scheduleAutoBackup(context: Context? = null) {
-        uploadToCloudImmediate()
+        scheduleDebouncedAutoBackup(delayMs = AUTO_BACKUP_DEBOUNCE_MS)
     }
 
     fun backupToCloudAsync(context: Context? = null, isExplicitUserRuleChange: Boolean = false) {
-        uploadToCloudImmediate(isExplicitUserRuleChange = isExplicitUserRuleChange)
+        scheduleDebouncedAutoBackup(
+            delayMs = AUTO_BACKUP_DEBOUNCE_MS,
+            isExplicitUserRuleChange = isExplicitUserRuleChange
+        )
+    }
+
+    /**
+     * Passive usage/intercept history sync throttled to at most once every 30 minutes,
+     * uploading ONLY if the deterministic backup payload actually changed.
+     */
+    fun schedulePassiveHistorySync() {
+        val nowElapsed = currentElapsedMs()
+        if (lastPassiveSyncElapsedMs > 0L && (nowElapsed - lastPassiveSyncElapsedMs) < PASSIVE_SYNC_MIN_INTERVAL_MS) {
+            return
+        }
+        if (!isRestoreCompletedForCurrentSession || isRestoringFromCloud.get()) {
+            return
+        }
+        lastPassiveSyncElapsedMs = nowElapsed
+        backupScope.launch(NonCancellable) {
+            if (!isRestoreCompletedForCurrentSession || isRestoringFromCloud.get()) return@launch
+            val email = resolveActiveCloudEmail() ?: return@launch
+            syncToCloudDirect(email, isManual = false)
+        }
+    }
+
+    /**
+     * Invoked when MainActivity moves to the background (onStop).
+     * Flushes any pending debounced rule backup or syncs passive history changes ONLY if data changed.
+     */
+    fun syncIfChangedOnAppBackground() {
+        if (!isRestoreCompletedForCurrentSession || isRestoringFromCloud.get()) return
+        debouncedSyncJob?.cancel()
+        debouncedSyncJob = backupScope.launch(NonCancellable) {
+            if (!isRestoreCompletedForCurrentSession || isRestoringFromCloud.get()) return@launch
+            val email = resolveActiveCloudEmail() ?: return@launch
+            syncToCloudDirect(email, isManual = false)
+        }
     }
 
     /**
@@ -604,6 +842,35 @@ class BackupManager(
             }
         }
         return result
+    }
+
+    /**
+     * Collects a pruned, cloud-safe SharedPreferences vault:
+     * - Excludes ephemeral clock-heartbeat files (`focus_time_integrity_prefs`, `time_integrity_prefs`)
+     *   and local notification rotation files (`focus_notification_messages`).
+     * - Strips ephemeral/debug/icon keys from all files.
+     * - Prunes `historical_dwell_cache` to [cutoffDateStr] and `intercept_tracker_prefs` to
+     *   [cutoffDateStr] + at most [maxInterceptEntries].
+     */
+    private fun collectCloudSharedPreferencesMap(
+        targetContext: Context = context,
+        cutoffDateStr: String?,
+        maxInterceptEntries: Int
+    ): Map<String, Map<String, Any>> {
+        val rawMap = collectAllSharedPreferencesMap(targetContext)
+        val filtered = LinkedHashMap<String, Map<String, Any>>()
+        for ((prefName, entries) in rawMap) {
+            if (!shouldIncludePrefFileInCloudBackup(prefName)) continue
+            val sanitizedEntries = when (prefName) {
+                "intercept_tracker_prefs" -> pruneInterceptPrefsMap(entries, cutoffDateStr, maxInterceptEntries)
+                "historical_dwell_cache" -> pruneDwellCacheMap(entries, cutoffDateStr)
+                else -> entries.filterKeys { key -> !shouldExcludePrefKeyFromCloudBackup(key) }
+            }
+            if (sanitizedEntries.isNotEmpty()) {
+                filtered[prefName] = sanitizedEntries
+            }
+        }
+        return filtered
     }
 
     /**
@@ -907,7 +1174,7 @@ class BackupManager(
         root.put("blockedKeywords", keywordsArray)
         root.put("keywords", keywordsArray)
 
-        // 6. All DailyUsageLog rows (30-Day Screen Time & App History)
+        // 6. All DailyUsageLog rows (never serialize cached app icons into backup payloads)
         val usageLogs = dao.getAllDailyUsageLogsSync()
         val usageLogsArray = JSONArray()
         usageLogs.forEach { log ->
@@ -916,9 +1183,6 @@ class BackupManager(
                 put("date", log.date)
                 put("minutesUsed", log.minutesUsed)
                 put("appName", log.appName)
-                if (!log.iconBase64.isNullOrEmpty()) {
-                    put("iconBase64", log.iconBase64)
-                }
             }
             usageLogsArray.put(obj)
         }
@@ -940,7 +1204,7 @@ class BackupManager(
         val prefsSnapshot = preferencesRepository.getPreferencesSnapshot()
         val prefsObj = JSONObject()
         prefsSnapshot.forEach { (k, v) ->
-            if (v != null) prefsObj.put(k, v)
+            if (v != null && !shouldExcludePrefKeyFromCloudBackup(k)) prefsObj.put(k, v)
         }
         root.put("preferences", prefsObj)
         root.put("theme", JSONObject().apply {
@@ -972,6 +1236,250 @@ class BackupManager(
         root.put("sharedPreferences", sharedPrefsJson)
 
         root.toString(2)
+    }
+
+    /**
+     * Builds a compact, pruned JSON snapshot tailored for GZIP-compressed Firestore storage:
+     * - Preserves 100% of all user rules (blocked apps, websites, keywords, groups/schedules,
+     *   screen time & session limits, Strict Mode passphrase/state, Emergency Breaks, Killswitch, themes).
+     * - Never includes cached app icons (`iconBase64`), raw debug logs, or ephemeral clock-heartbeat keys.
+     * - Caps historical usage/screen-time logs to the most recent [maxHistoryDays] days (default 14)
+     *   and caps intercept logs to [maxHistoryDays] days / [maxInterceptEntries] entries (default 500).
+     */
+    suspend fun createCloudBackupJson(
+        maxHistoryDays: Int = DEFAULT_CLOUD_HISTORY_DAYS,
+        maxInterceptEntries: Int = DEFAULT_MAX_INTERCEPT_ENTRIES
+    ): String = withContext(Dispatchers.IO) {
+        val root = JSONObject()
+        root.put("version", BACKUP_VERSION)
+        root.put("formatVersion", CLOUD_FORMAT_VERSION)
+        val now = TimeIntegrityManager.getTrueTimeMillis()
+        val todayStr = TimeIntegrityManager.getTrueDateString()
+        val cutoffDateStr = computeCutoffDateString(todayStr, maxHistoryDays)
+        root.put("timestamp", now)
+        root.put("lastUpdated", now)
+
+        // 1. Blocked Apps (100% intact)
+        val blockedApps = dao.getAllBlockedAppsSync()
+        val blockedAppsArray = JSONArray()
+        val blockedPackageNamesArray = JSONArray()
+        blockedApps.forEach { app ->
+            blockedPackageNamesArray.put(app.packageName)
+            blockedAppsArray.put(
+                JSONObject().apply {
+                    put("packageName", app.packageName)
+                    put("appName", app.appName)
+                    put("dateAdded", app.dateAdded)
+                }
+            )
+        }
+        root.put("blockedApps", blockedAppsArray)
+        root.put("blockedPackageNames", blockedPackageNamesArray)
+
+        // 2. Screen Time Limits & Per-Session Limits (100% intact)
+        val limits = dao.getAllScreenTimeLimitsSync()
+        val limitsArray = JSONArray()
+        limits.forEach { limit ->
+            limitsArray.put(
+                JSONObject().apply {
+                    put("packageName", limit.packageName)
+                    put("dailyLimitMinutes", limit.dailyLimitMinutes)
+                    put("usedMinutesToday", limit.usedMinutesToday)
+                    put("lastResetDate", limit.lastResetDate)
+                    put("sessionLimitSeconds", limit.sessionLimitSeconds)
+                    put("cooldownSeconds", limit.cooldownSeconds)
+                    put("currentSessionUsedMs", limit.currentSessionUsedMs)
+                    put("lastSessionExitTimestamp", limit.lastSessionExitTimestamp)
+                    put("cooldownEndTimestamp", limit.cooldownEndTimestamp)
+                }
+            )
+        }
+        root.put("screenTimeLimits", limitsArray)
+
+        // 3. App Groups & Group Apps (100% intact)
+        val groups = dao.getAllGroupsSync()
+        val groupApps = dao.getAllGroupAppsSync()
+        val membersByGroupId = groupApps.groupBy({ it.groupId }, { it.packageName })
+        val groupsArray = JSONArray()
+        groups.forEach { group ->
+            val (startH, startM) = parseScheduleHourMinute(group.scheduleStart, 9, 0)
+            val (endH, endM) = parseScheduleHourMinute(group.scheduleEnd, 17, 0)
+            groupsArray.put(
+                JSONObject().apply {
+                    put("id", group.id)
+                    put("name", group.name)
+                    put("budgetEnabled", group.budgetEnabled)
+                    put("dailyBudgetMinutes", group.dailyBudgetMinutes)
+                    put("usedMinutesToday", group.usedMinutesToday)
+                    put("lastResetDate", group.lastResetDate)
+                    put("scheduleEnabled", group.scheduleEnabled)
+                    put("scheduleStart", group.scheduleStart)
+                    put("scheduleEnd", group.scheduleEnd)
+                    put("startHour", startH)
+                    put("startMinute", startM)
+                    put("endHour", endH)
+                    put("endMinute", endM)
+                    put("daysOfWeek", JSONArray(group.daysOfWeek.toList()))
+                    put("sessionLimitEnabled", group.sessionLimitEnabled)
+                    put("sessionLimitSeconds", group.sessionLimitSeconds)
+                    put("cooldownSeconds", group.cooldownSeconds)
+                    put("currentSessionUsedMs", group.currentSessionUsedMs)
+                    put("lastSessionExitTimestamp", group.lastSessionExitTimestamp)
+                    put("cooldownEndTimestamp", group.cooldownEndTimestamp)
+                    put("memberPackages", JSONArray(membersByGroupId[group.id] ?: emptyList<String>()))
+                }
+            )
+        }
+        root.put("appGroups", groupsArray)
+
+        val groupAppsArray = JSONArray()
+        groupApps.forEach { ga ->
+            groupAppsArray.put(
+                JSONObject().apply {
+                    put("groupId", ga.groupId)
+                    put("packageName", ga.packageName)
+                }
+            )
+        }
+        root.put("groupApps", groupAppsArray)
+
+        // 4. Blocked Websites (100% intact)
+        val websitesArray = JSONArray()
+        dao.getAllBlockedWebsitesSync().forEach { site ->
+            websitesArray.put(
+                JSONObject().apply {
+                    put("id", site.id)
+                    put("domainOrUrl", site.domainOrUrl)
+                    put("dateAdded", site.dateAdded)
+                }
+            )
+        }
+        root.put("blockedWebsites", websitesArray)
+
+        // 5. Blocked Keywords (100% intact)
+        val keywordsArray = JSONArray()
+        dao.getAllBlockedKeywordsSync().forEach { kw ->
+            keywordsArray.put(
+                JSONObject().apply {
+                    put("id", kw.id)
+                    put("keyword", kw.keyword)
+                    put("caseSensitive", kw.caseSensitive)
+                    put("dateAdded", kw.dateAdded)
+                }
+            )
+        }
+        root.put("blockedKeywords", keywordsArray)
+
+        // 6. Pruned DailyUsageLog rows (most recent maxHistoryDays only, NEVER iconBase64)
+        val usageLogsArray = JSONArray()
+        if (cutoffDateStr != null) {
+            dao.getAllDailyUsageLogsSync()
+                .filter { it.date >= cutoffDateStr }
+                .forEach { log ->
+                    usageLogsArray.put(
+                        JSONObject().apply {
+                            put("packageName", log.packageName)
+                            put("date", log.date)
+                            put("minutesUsed", log.minutesUsed)
+                            put("appName", log.appName)
+                        }
+                    )
+                }
+        }
+        root.put("dailyUsageLogs", usageLogsArray)
+
+        // 7. Pruned DailyScreenTime rows (most recent maxHistoryDays only)
+        val screenTimesArray = JSONArray()
+        if (cutoffDateStr != null) {
+            dao.getAllDailyScreenTimesSync()
+                .filter { it.date >= cutoffDateStr }
+                .forEach { item ->
+                    screenTimesArray.put(
+                        JSONObject().apply {
+                            put("date", item.date)
+                            put("screenOnMinutes", item.screenOnMinutes)
+                        }
+                    )
+                }
+        }
+        root.put("dailyScreenTimes", screenTimesArray)
+
+        // 8. Preferences & Theme Snapshot (excluding ephemeral keys)
+        val prefsSnapshot = preferencesRepository.getPreferencesSnapshot()
+        val prefsObj = JSONObject()
+        prefsSnapshot.forEach { (k, v) ->
+            if (v != null && !shouldExcludePrefKeyFromCloudBackup(k)) {
+                prefsObj.put(k, v)
+            }
+        }
+        root.put("preferences", prefsObj)
+
+        // 9. Pruned SharedPreferences Vault (user settings, emergency breaks, killswitch, capped intercepts/dwell)
+        val cloudSharedPrefs = collectCloudSharedPreferencesMap(
+            targetContext = context,
+            cutoffDateStr = cutoffDateStr,
+            maxInterceptEntries = maxInterceptEntries
+        )
+        val sharedPrefsJson = JSONObject()
+        for ((fileName, entries) in cloudSharedPrefs) {
+            val fileJson = JSONObject()
+            for ((k, v) in entries) {
+                fileJson.put(k, v)
+            }
+            sharedPrefsJson.put(fileName, fileJson)
+        }
+        root.put("sharedPreferencesVault", sharedPrefsJson)
+
+        root.toString()
+    }
+
+    private data class SafeCompressedCloudPayload(
+        val plainJson: String,
+        val compressedBase64: String,
+        val compressedBytes: Int
+    )
+
+    /**
+     * Builds and GZIP-compresses the cloud backup payload, guaranteeing the final size stays
+     * strictly under [MAX_CLOUD_PAYLOAD_BYTES] (900,000 bytes). Automatically trims older
+     * history/intercept logs across progressive tiers if ever needed.
+     */
+    private suspend fun buildSafeCompressedCloudPayload(): SafeCompressedCloudPayload? {
+        val trimTiers = listOf(
+            DEFAULT_CLOUD_HISTORY_DAYS to DEFAULT_MAX_INTERCEPT_ENTRIES,
+            7 to 200,
+            3 to 50,
+            1 to 0,
+            0 to 0
+        )
+        var lastByteCount = 0
+        for ((days, maxIntercepts) in trimTiers) {
+            val json = createCloudBackupJson(
+                maxHistoryDays = days,
+                maxInterceptEntries = maxIntercepts
+            )
+            val compressed = compressPayload(json)
+            val byteSize = compressed.toByteArray(Charsets.UTF_8).size
+            lastByteCount = byteSize
+            if (byteSize <= MAX_CLOUD_PAYLOAD_BYTES) {
+                if (days < DEFAULT_CLOUD_HISTORY_DAYS) {
+                    Log.w(
+                        TAG,
+                        "Cloud backup trimmed history to ${days}d / $maxIntercepts intercepts to stay under 900KB ($byteSize bytes)"
+                    )
+                }
+                return SafeCompressedCloudPayload(
+                    plainJson = json,
+                    compressedBase64 = compressed,
+                    compressedBytes = byteSize
+                )
+            }
+        }
+        Log.e(
+            TAG,
+            "Cloud backup payload still exceeds $MAX_CLOUD_PAYLOAD_BYTES bytes ($lastByteCount bytes) after trimming all logs; aborting Firestore write"
+        )
+        return null
     }
 
     /**
@@ -1519,15 +2027,30 @@ class BackupManager(
 
     /**
      * Restores from a Firestore document map.
-     * Prefers the lossless `vaultJson` string if present, and also applies `preferencesVault`
-     * and `focus_lock_data` maps for complete forward/backward compatibility.
+     * Supports both formatVersion 2 GZIP+Base64 `compressedPayload` and legacy uncompressed
+     * `vaultJson` / `preferencesVault` / `focus_lock_data` documents cleanly.
      */
     internal suspend fun restoreFromStateMap(
         data: Map<String, Any?>,
         clearExisting: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
         try {
-            // 1. If preferencesVault is stored at top level of Firestore doc, apply it first
+            // 1. Format v2: If GZIP+Base64 compressedPayload is present, decode & decompress cleanly
+            val compressedPayload = data["compressedPayload"] as? String
+            if (!compressedPayload.isNullOrBlank()) {
+                val decompressedJson = runCatching { decompressPayload(compressedPayload) }
+                    .onFailure { e -> Log.e(TAG, "Failed to decompress cloud backup payload", e) }
+                    .getOrNull()
+                if (!decompressedJson.isNullOrBlank()) {
+                    val restored = restoreFromBackupJson(
+                        jsonString = decompressedJson,
+                        clearExisting = clearExisting
+                    )
+                    if (restored) return@withContext true
+                }
+            }
+
+            // 2. Legacy v1 fallback: If preferencesVault is stored at top level of Firestore doc, apply it first
             val topLevelPrefsVault = data["preferencesVault"] as? Map<*, *>
             if (topLevelPrefsVault != null) {
                 @Suppress("UNCHECKED_CAST")
@@ -1538,7 +2061,7 @@ class BackupManager(
                 )
             }
 
-            // 2. If lossless vaultJson string is present, restore from it directly
+            // 3. Legacy v1 fallback: If lossless vaultJson string is present, restore from it directly
             val vaultJsonStr = data["vaultJson"] as? String
             if (!vaultJsonStr.isNullOrBlank()) {
                 val restored = restoreFromBackupJson(
@@ -1548,7 +2071,7 @@ class BackupManager(
                 if (restored) return@withContext true
             }
 
-            // 3. Fallback: convert structured Firestore map to JSONObject and restore via resilient parser
+            // 4. Legacy v1 fallback: convert structured Firestore map to JSONObject and restore via resilient parser
             val payload = (data["focus_lock_data"] as? Map<*, *>) ?: data
             val jsonObject = mapToJsonObject(payload)
             restoreFromBackupJson(jsonObject.toString(), clearExisting = clearExisting)
@@ -1648,9 +2171,9 @@ class BackupManager(
 
     private fun extractCloudRuleCount(data: Map<String, Any?>?): Int {
         if (data == null) return 0
-        val vaultJson = data["vaultJson"] as? String
-        if (!vaultJson.isNullOrBlank()) {
-            val summary = parseCrossVersionBackupSummary(vaultJson)
+        val extractedJson = extractCloudJsonFromDocument(data)
+        if (!extractedJson.isNullOrBlank()) {
+            val summary = parseCrossVersionBackupSummary(extractedJson)
             return summary.blockedPackageNames.size +
                     summary.limitsCount +
                     summary.groupsCount +
@@ -1674,6 +2197,31 @@ class BackupManager(
     private fun hasCloudUserData(data: Map<String, Any?>?): Boolean {
         if (data == null) return false
         if (extractCloudRuleCount(data) > 0) return true
+
+        val extractedJson = extractCloudJsonFromDocument(data)
+        if (!extractedJson.isNullOrBlank()) {
+            val root = runCatching { JSONObject(extractedJson) }.getOrNull()
+            val payload = root?.optJSONObject("focus_lock_data") ?: root
+            if (payload != null) {
+                val vault = payload.optJSONObject("sharedPreferencesVault")
+                    ?: payload.optJSONObject("sharedPreferences")
+                if (vault != null && vault.length() > 0) return true
+                val usageLen = payload.optJSONArray("dailyUsageLogs")?.length() ?: 0
+                val screenLen = payload.optJSONArray("dailyScreenTimes")?.length() ?: 0
+                if (usageLen > 0 || screenLen > 0) return true
+                val prefs = payload.optJSONObject("preferences")
+                if (prefs != null && (
+                        prefs.has("base_theme_mode") ||
+                        prefs.has("secondary_palette") ||
+                        prefs.optBoolean("cheat_protection_enabled", false) ||
+                        prefs.optBoolean("invincible_mode_enabled", false)
+                    )
+                ) {
+                    return true
+                }
+            }
+        }
+
         val prefsVault = data["preferencesVault"] as? Map<*, *>
         if (!prefsVault.isNullOrEmpty()) return true
         val payload = (data["focus_lock_data"] as? Map<*, *>) ?: data
@@ -1691,20 +2239,15 @@ class BackupManager(
 
     private fun reportFirestoreFailure(operation: String, path: String, e: Throwable) {
         val details = "${e.javaClass.simpleName}: ${e.localizedMessage ?: e.message ?: "Unknown Firestore error"}"
-        Log.e(TAG, "Firestore $operation failed at [$path] -> $details", e)
+        Log.e("FocusLockBackup", "Firestore $operation failed at [$path] -> $details", e)
         val userMessage = "$operation failed: ${e.localizedMessage ?: e.message ?: e.javaClass.simpleName}"
         _lastSyncErrorFlow.value = userMessage
-        CoroutineScope(Dispatchers.Main).launch {
-            runCatching {
-                Toast.makeText(context.applicationContext, userMessage, Toast.LENGTH_LONG).show()
-            }
-        }
     }
 
     /**
-     * Uploads 100% of user data (`SharedPreferences` + Room `FocusDatabase` + embedded JSON export)
-     * directly to `focus_lock_cloud_backups/{email.trim().lowercase()}` without requiring
-     * `FirebaseAuth.currentUser` or an `idToken`.
+     * Uploads a pruned, GZIP-compressed snapshot of 100% of user rules, settings, and recent
+     * 14-day history directly to `focus_lock_cloud_backups/{email.trim().lowercase()}` cleanly
+     * under Firestore's 1 MB document limit.
      */
     suspend fun syncToCloudDirect(email: String, isManual: Boolean = false): Result<Long> = withContext(Dispatchers.IO) {
         if (!isRestoreCompletedForCurrentSession) {
@@ -1723,10 +2266,14 @@ class BackupManager(
             }
 
             val now = TimeIntegrityManager.getTrueTimeMillis()
-            val vaultJson = createBackupJson()
-            val currentHash = computeDeterministicPayloadHash(vaultJson)
+            val safePayload = buildSafeCompressedCloudPayload()
+                ?: return@withContext Result.failure(
+                    IllegalStateException("Cloud backup payload exceeds safe Firestore size limit")
+                )
 
-            // Deduplicate identical payloads to prevent infinite upload loops
+            val currentHash = computeDeterministicPayloadHash(safePayload.plainJson)
+
+            // Deduplicate identical payloads to prevent unnecessary Firestore writes
             if (!isManual && currentHash == lastUploadedJsonHash && lastUploadedJsonHash != 0) {
                 return@withContext Result.success(now)
             }
@@ -1739,31 +2286,24 @@ class BackupManager(
 
             FirebaseInitializer.ensureInitialized(context)
 
-            val stateMap = collectFullStateMap()
-            val allSharedPrefsVault = collectAllSharedPreferencesMap(context)
             val metaPrefs = context.getSharedPreferences(AUTH_SESSION_META_PREFS, Context.MODE_PRIVATE)
             val displayName = metaPrefs.getString(KEY_ACTIVE_DISPLAY_NAME, null)?.takeIf { it.isNotBlank() }
 
             val docPath = "$FIRESTORE_CLOUD_BACKUPS_COLLECTION/$normalizedEmail"
             val docPayload = mutableMapOf<String, Any?>(
                 "email" to normalizedEmail,
+                "formatVersion" to CLOUD_FORMAT_VERSION,
                 "version" to BACKUP_VERSION,
                 "backupSchemaVersion" to BACKUP_VERSION,
                 "timestamp" to now,
                 "lastUpdated" to now,
                 "updatedAt" to now,
-                "vaultJson" to vaultJson,
-                "preferencesVault" to allSharedPrefsVault,
-                "sharedPreferencesVault" to allSharedPrefsVault,
-                "focus_lock_data" to stateMap
+                "compressedPayload" to safePayload.compressedBase64,
+                "compressedBytes" to safePayload.compressedBytes,
+                "ruleCount" to localRuleCount
             )
             if (displayName != null) {
                 docPayload["displayName"] = displayName
-            }
-            for ((key, value) in stateMap) {
-                if (key !in docPayload) {
-                    docPayload[key] = value
-                }
             }
 
             withTimeout(CLOUD_TIMEOUT_MS) {
@@ -1778,13 +2318,13 @@ class BackupManager(
             }
 
             lastUploadedJsonHash = currentHash
+            lastPassiveSyncElapsedMs = currentElapsedMs()
             _lastSyncErrorFlow.value = null
             runCatching { preferencesRepository.setLastCloudBackupTime(now) }
-            Log.d(TAG, "Cloud backup completed to [$docPath] at $now")
+            Log.d(TAG, "Cloud backup completed to [$docPath] (${safePayload.compressedBytes} compressed bytes) at $now")
             Result.success(now)
         } catch (e: Exception) {
-            lastUploadedJsonHash = 0
-            Log.e(TAG, "Cloud backup failed for $email: ${e.message}", e)
+            Log.e("FocusLockBackup", "Cloud backup failed for $email: ${e.message}", e)
             Result.failure(e)
         }
     }
@@ -1882,7 +2422,8 @@ class BackupManager(
                     .putString(KEY_ACTIVE_GMAIL_EMAIL, normalizedEmail)
                     .putBoolean(KEY_IS_CLOUD_RESTORED_FOR_SESSION, true)
                     .commit()
-                lastUploadedJsonHash = computeDeterministicPayloadHash(createBackupJson())
+                lastUploadedJsonHash = computeDeterministicPayloadHash(createCloudBackupJson())
+                lastPassiveSyncElapsedMs = currentElapsedMs()
                 isRestoreCompletedForCurrentSession = true
                 isCloudSessionReady = true
                 _lastSyncErrorFlow.value = null

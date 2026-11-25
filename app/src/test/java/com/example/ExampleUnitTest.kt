@@ -1424,6 +1424,102 @@ class ExampleUnitTest {
         SettingsTamperDetector.clearDeviceAdminLaunchTimestamp(context = null)
         assertFalse(SettingsTamperDetector.isWithinDeviceAdminLaunchWindow(context = null, nowElapsedMs = 25_000L))
     }
+
+    @Test
+    fun testCloudBackupGzipCompressionAndBackwardCompatibleExtraction() {
+        val sampleJson = buildString {
+            append("{\"version\":7,\"formatVersion\":2,\"blockedApps\":[")
+            for (i in 1..250) {
+                if (i > 1) append(",")
+                append("{\"packageName\":\"com.example.distraction$i\",\"appName\":\"App $i\",\"dateAdded\":1730000000000}")
+            }
+            append("],\"blockedWebsites\":[{\"id\":1,\"domainOrUrl\":\"youtube.com\"}],\"preferences\":{\"base_theme_mode\":\"AMOLED\"}}")
+        }
+
+        val compressed = com.example.data.backup.BackupManager.compressPayload(sampleJson)
+        assertTrue("GZIP+Base64 payload must be significantly smaller than raw JSON", compressed.length < sampleJson.length / 2)
+        assertTrue("Compressed payload must stay well under 900KB limit", compressed.toByteArray(Charsets.UTF_8).size < com.example.data.backup.BackupManager.MAX_CLOUD_PAYLOAD_BYTES)
+
+        val decompressed = com.example.data.backup.BackupManager.decompressPayload(compressed)
+        assertEquals(sampleJson, decompressed)
+
+        // Format v2 document extraction
+        val v2Doc = mapOf<String, Any?>(
+            "formatVersion" to com.example.data.backup.BackupManager.CLOUD_FORMAT_VERSION,
+            "compressedPayload" to compressed
+        )
+        assertEquals(sampleJson, com.example.data.backup.BackupManager.extractCloudJsonFromDocument(v2Doc))
+
+        // Legacy v1 uncompressed document fallback extraction
+        val v1Doc = mapOf<String, Any?>(
+            "version" to 7,
+            "vaultJson" to sampleJson
+        )
+        assertEquals(sampleJson, com.example.data.backup.BackupManager.extractCloudJsonFromDocument(v1Doc))
+    }
+
+    @Test
+    fun testCloudBackup14DayPruningAnd500InterceptCap() {
+        val cutoff = com.example.data.backup.BackupManager.computeCutoffDateString("2026-11-24", 14)
+        assertEquals("2026-11-11", cutoff)
+
+        val dwellEntries = mapOf<String, Any>(
+            "daily_dwell_2026-10-01" to "__type_int__:120",
+            "daily_dwell_2026-11-10" to "__type_int__:110",
+            "daily_dwell_2026-11-11" to "__type_int__:95",
+            "daily_dwell_2026-11-24" to "__type_int__:60"
+        )
+        val prunedDwell = com.example.data.backup.BackupManager.pruneDwellCacheMap(dwellEntries, cutoff)
+        assertEquals(2, prunedDwell.size)
+        assertTrue(prunedDwell.containsKey("daily_dwell_2026-11-11"))
+        assertTrue(prunedDwell.containsKey("daily_dwell_2026-11-24"))
+        assertFalse(prunedDwell.containsKey("daily_dwell_2026-11-10"))
+
+        // Build > 600 intercept entries across old + recent dates
+        val interceptEntries = LinkedHashMap<String, Any>()
+        interceptEntries["app_2026-10-01_com.old.app"] = "__type_int__:5"
+        interceptEntries["total_2026-11-24"] = "__type_int__:700"
+        for (i in 1..600) {
+            interceptEntries["app_2026-11-24_com.app.item$i"] = "__type_int__:$i"
+        }
+        val prunedIntercepts = com.example.data.backup.BackupManager.pruneInterceptPrefsMap(
+            entries = interceptEntries,
+            cutoffDateStr = cutoff,
+            maxEntries = com.example.data.backup.BackupManager.DEFAULT_MAX_INTERCEPT_ENTRIES
+        )
+        assertEquals(500, prunedIntercepts.size)
+        assertFalse("Dates older than 14 days must be excluded", prunedIntercepts.containsKey("app_2026-10-01_com.old.app"))
+        assertTrue("Most recent day total must be preserved", prunedIntercepts.containsKey("total_2026-11-24"))
+    }
+
+    @Test
+    fun testCloudBackupExcludesEphemeralClockAndBackgroundPollingKeys() {
+        // Ephemeral files excluded from cloud backup
+        assertFalse(com.example.data.backup.BackupManager.shouldIncludePrefFileInCloudBackup("focus_time_integrity_prefs"))
+        assertFalse(com.example.data.backup.BackupManager.shouldIncludePrefFileInCloudBackup("time_integrity_prefs"))
+        assertFalse(com.example.data.backup.BackupManager.shouldIncludePrefFileInCloudBackup("focus_notification_messages"))
+        assertTrue(com.example.data.backup.BackupManager.shouldIncludePrefFileInCloudBackup("user_preferences_sync"))
+        assertTrue(com.example.data.backup.BackupManager.shouldIncludePrefFileInCloudBackup("focus_emergency_breaks"))
+        assertTrue(com.example.data.backup.BackupManager.shouldIncludePrefFileInCloudBackup("focus_killswitch_prefs"))
+
+        // High-frequency background keys must NEVER trigger immediate cloud upload
+        assertTrue(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("anchor_wall_time"))
+        assertTrue(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("anchor_elapsed_realtime"))
+        assertTrue(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("saved_boot_count"))
+        assertTrue(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("last_tick_timestamp"))
+        assertTrue(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("last_cloud_backup_time"))
+        assertTrue(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("last_device_admin_launch_timestamp"))
+        assertTrue(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("daily_dwell_2026-11-24"))
+        assertTrue(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("accessibility_temp_flag"))
+        assertTrue(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("total_2026-11-24"))
+
+        // Real user settings MUST still trigger debounced cloud upload
+        assertFalse(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("base_theme_mode"))
+        assertFalse(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("secondary_palette"))
+        assertFalse(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("cheat_protection_enabled"))
+        assertFalse(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("emergency_breaks_remaining"))
+        assertFalse(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("cognitive_passphrase"))
+    }
 }
 
 

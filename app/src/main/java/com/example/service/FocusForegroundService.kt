@@ -217,13 +217,13 @@ class FocusForegroundService : Service() {
                 loopCounter++
                 checkMidnightReset()
 
-                // Every 60 seconds (1 minute), automatically sync minute-by-minute usage data and session stats to cloud
-                if (loopCounter % 60 == 0) {
+                // Every 30 minutes (1800s), run a passive history sync (only uploads if data actually changed)
+                if (loopCounter % 1800 == 0) {
                     try {
                         val app = application as? FocusApplication
-                        app?.backupManager?.backupToCloudAsync(this@FocusForegroundService)
+                        app?.backupManager?.schedulePassiveHistorySync()
                     } catch (e: Exception) {
-                        Log.d(TAG, "Minute-by-minute cloud sync notice: ${e.message}")
+                        Log.d(TAG, "Passive 30-minute cloud sync notice: ${e.message}")
                     }
                 }
 

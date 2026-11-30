@@ -57,13 +57,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -323,10 +324,48 @@ fun MainFocusApp(viewModel: FocusViewModel) {
         containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
             val view = androidx.compose.ui.platform.LocalView.current
-            val outerCapsuleBg = MaterialTheme.colorScheme.primary
-                .copy(alpha = 0.06f)
-                .compositeOver(Color(0xFF0E0E14))
-            val outerCapsuleBorder = MaterialTheme.colorScheme.primary.copy(alpha = 0.50f)
+            val primaryColor = MaterialTheme.colorScheme.primary
+            val bgColor = MaterialTheme.colorScheme.background
+            val isLightMode = bgColor.luminance() > 0.5f
+            val isAmoledMode = !isLightMode && bgColor == Color.Black
+            val isDarkMode = !isLightMode && !isAmoledMode
+
+            val capsuleShape = RoundedCornerShape(percent = 50)
+
+            val outerCapsuleBg = when {
+                isLightMode -> primaryColor.copy(alpha = 0.03f).compositeOver(Color(0xFFFFFFFF))
+                isDarkMode -> primaryColor.copy(alpha = 0.06f).compositeOver(Color(0xFF1A1B24))
+                else -> primaryColor.copy(alpha = 0.06f).compositeOver(Color(0xFF0E0E14))
+            }
+            val outerCapsuleBorder = when {
+                isLightMode -> primaryColor.copy(alpha = 0.45f)
+                isDarkMode -> primaryColor.copy(alpha = 0.48f)
+                else -> primaryColor.copy(alpha = 0.50f)
+            }
+            val outerShadowElevation = when {
+                isLightMode -> 10.dp
+                isDarkMode -> 8.dp
+                else -> 12.dp
+            }
+            val outerShadowAmbient = if (isLightMode) Color.Black.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.35f)
+            val outerShadowSpot = if (isLightMode) Color.Black.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.45f)
+
+            val selectedInnerPillBg = when {
+                isLightMode -> primaryColor.copy(alpha = 0.14f)
+                isDarkMode -> primaryColor.copy(alpha = 0.22f).compositeOver(Color(0xFF252734))
+                else -> primaryColor.copy(alpha = 0.20f).compositeOver(Color(0xFF1C1D26))
+            }
+            val selectedInnerPillBorder = when {
+                isLightMode -> primaryColor.copy(alpha = 0.35f)
+                isDarkMode -> primaryColor.copy(alpha = 0.42f)
+                else -> primaryColor.copy(alpha = 0.45f)
+            }
+            val selectedLabelTarget = if (isLightMode) Color(0xFF1A1C24) else Color.White
+            val unselectedContentTarget = when {
+                isLightMode -> Color(0xFF5F6368)
+                isDarkMode -> Color.White.copy(alpha = 0.56f)
+                else -> Color.White.copy(alpha = 0.50f)
+            }
 
             Box(
                 modifier = Modifier
@@ -340,11 +379,17 @@ fun MainFocusApp(viewModel: FocusViewModel) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(78.dp)
+                        .shadow(
+                            elevation = outerShadowElevation,
+                            shape = capsuleShape,
+                            ambientColor = outerShadowAmbient,
+                            spotColor = outerShadowSpot
+                        )
                         .testTag("bottom_navigation_bar"),
-                    shape = RoundedCornerShape(percent = 50),
+                    shape = capsuleShape,
                     color = outerCapsuleBg,
                     border = BorderStroke(width = 1.2.dp, color = outerCapsuleBorder),
-                    shadowElevation = 12.dp,
+                    shadowElevation = 0.dp,
                     tonalElevation = 0.dp
                 ) {
                     Row(
@@ -355,9 +400,6 @@ fun MainFocusApp(viewModel: FocusViewModel) {
                     ) {
                         tabs.forEach { tab ->
                             val isSelected = !isViewingAnalytics && currentTabIndex == tab.routeIndex
-                            val selectedInnerPillBg = MaterialTheme.colorScheme.primary
-                                .copy(alpha = 0.20f)
-                                .compositeOver(Color(0xFF1C1D26))
 
                             val pillBgColor by animateColorAsState(
                                 targetValue = if (isSelected) selectedInnerPillBg else Color.Transparent,
@@ -365,29 +407,17 @@ fun MainFocusApp(viewModel: FocusViewModel) {
                                 label = "tab_pill_bg_${tab.routeIndex}"
                             )
                             val pillBorderColor by animateColorAsState(
-                                targetValue = if (isSelected) {
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
-                                } else {
-                                    Color.Transparent
-                                },
+                                targetValue = if (isSelected) selectedInnerPillBorder else Color.Transparent,
                                 animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
                                 label = "tab_pill_border_${tab.routeIndex}"
                             )
                             val iconTint by animateColorAsState(
-                                targetValue = if (isSelected) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    Color.White.copy(alpha = 0.50f)
-                                },
+                                targetValue = if (isSelected) primaryColor else unselectedContentTarget,
                                 animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
                                 label = "tab_icon_tint_${tab.routeIndex}"
                             )
                             val labelColor by animateColorAsState(
-                                targetValue = if (isSelected) {
-                                    Color.White
-                                } else {
-                                    Color.White.copy(alpha = 0.50f)
-                                },
+                                targetValue = if (isSelected) selectedLabelTarget else unselectedContentTarget,
                                 animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
                                 label = "tab_label_color_${tab.routeIndex}"
                             )
@@ -397,14 +427,14 @@ fun MainFocusApp(viewModel: FocusViewModel) {
                                     .weight(1f)
                                     .fillMaxHeight()
                                     .testTag(tab.testTag)
-                                    .clip(RoundedCornerShape(percent = 50))
+                                    .clip(capsuleShape)
                                     .background(
                                         color = pillBgColor,
-                                        shape = RoundedCornerShape(percent = 50)
+                                        shape = capsuleShape
                                     )
                                     .border(
                                         border = BorderStroke(width = 1.dp, color = pillBorderColor),
-                                        shape = RoundedCornerShape(percent = 50)
+                                        shape = capsuleShape
                                     )
                                     .clickable {
                                         com.example.util.FocusHaptics.tick(view)
@@ -416,7 +446,7 @@ fun MainFocusApp(viewModel: FocusViewModel) {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .padding(horizontal = 4.dp),
+                                        .padding(horizontal = 2.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.Center
                                 ) {
@@ -430,10 +460,11 @@ fun MainFocusApp(viewModel: FocusViewModel) {
                                     Text(
                                         text = tab.title,
                                         color = labelColor,
-                                        fontSize = 11.5.sp,
+                                        fontSize = 10.sp,
+                                        letterSpacing = (-0.2).sp,
                                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        softWrap = false
                                     )
                                 }
                             }

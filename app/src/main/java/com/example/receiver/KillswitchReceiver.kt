@@ -18,11 +18,15 @@ class KillswitchReceiver : BroadcastReceiver() {
             ACTION_SESSION_EXPIRED -> {
                 KillswitchManager.onKillswitchExpired(context)
             }
+            ACTION_SCHEDULE_START -> {
+                KillswitchManager.onScheduleStartAlarm(context)
+            }
         }
     }
 
     companion object {
         const val ACTION_BREAK_EXPIRED = "com.example.action.KILLSWITCH_BREAK_EXPIRED"
         const val ACTION_SESSION_EXPIRED = "com.example.action.KILLSWITCH_SESSION_EXPIRED"
+        const val ACTION_SCHEDULE_START = "com.example.action.KILLSWITCH_SCHEDULE_START"
     }
 }

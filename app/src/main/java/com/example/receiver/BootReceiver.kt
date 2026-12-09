@@ -15,11 +15,13 @@ class BootReceiver : BroadcastReceiver() {
         when (action) {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
                 TimeIntegrityManager.onBootCompleted(context)
+                com.example.util.KillswitchManager.init(context)
                 FocusForegroundService.startService(context)
                 FocusNotificationScheduler.scheduleNext9PmAlarm(context)
             }
             Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
                 TimeIntegrityManager.onTimeChanged(context)
+                com.example.util.KillswitchManager.refreshEvaluation(context)
                 FocusNotificationScheduler.scheduleNext9PmAlarm(context)
             }
         }

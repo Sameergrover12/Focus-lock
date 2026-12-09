@@ -99,6 +99,7 @@ fun AppsScreen(
     val blockedApps by viewModel.blockedApps.collectAsStateWithLifecycle()
     val screenLimits by viewModel.screenTimeLimits.collectAsStateWithLifecycle()
     val isCheatProtectionEnabled by viewModel.isCheatProtectionEnabled.collectAsStateWithLifecycle()
+    val savedCheatPassphrase by viewModel.savedCheatPassphrase.collectAsStateWithLifecycle()
     val todayUsageLogs by viewModel.todayUsageLogs.collectAsStateWithLifecycle()
 
     var searchQuery by remember { mutableStateOf("") }
@@ -215,7 +216,8 @@ fun AppsScreen(
         CheatProtectionAuthDialog(
             action = action,
             onVerify = { viewModel.verifyCheatPassphrase(it) },
-            onDismiss = { pendingCheatAction = null }
+            onDismiss = { pendingCheatAction = null },
+            savedPassphrase = savedCheatPassphrase
         )
     }
 

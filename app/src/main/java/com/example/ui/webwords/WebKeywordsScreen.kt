@@ -84,6 +84,7 @@ fun WebKeywordsScreen(
     val websites by viewModel.blockedWebsites.collectAsStateWithLifecycle()
     val keywords by viewModel.blockedKeywords.collectAsStateWithLifecycle()
     val isCheatProtectionEnabled by viewModel.isCheatProtectionEnabled.collectAsStateWithLifecycle()
+    val savedCheatPassphrase by viewModel.savedCheatPassphrase.collectAsStateWithLifecycle()
 
     var newWebsiteInput by remember { mutableStateOf("") }
     var newKeywordInput by remember { mutableStateOf("") }
@@ -155,7 +156,8 @@ fun WebKeywordsScreen(
         CheatProtectionAuthDialog(
             action = action,
             onVerify = { viewModel.verifyCheatPassphrase(it) },
-            onDismiss = { pendingCheatAction = null }
+            onDismiss = { pendingCheatAction = null },
+            savedPassphrase = savedCheatPassphrase
         )
     }
 

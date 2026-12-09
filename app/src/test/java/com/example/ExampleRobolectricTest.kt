@@ -270,4 +270,99 @@ class ExampleRobolectricTest {
       java.util.TimeZone.setDefault(originalTz)
     }
   }
+
+  @Test
+  fun `killswitch schedules support overnight overlap tamper resistance and 90m break persistence`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val originalTz = java.util.TimeZone.getDefault()
+    try {
+      java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"))
+      val tz = java.util.TimeZone.getTimeZone("UTC")
+      val cal = java.util.Calendar.getInstance(tz).apply {
+        set(2026, java.util.Calendar.DECEMBER, 11, 22, 35, 0) // Friday 22:35 UTC
+        set(java.util.Calendar.MILLISECOND, 0)
+      }
+      var fakeWall = cal.timeInMillis
+      var fakeElapsed = 50_000L
+
+      com.example.util.TimeIntegrityManager.wallClockProvider = { fakeWall }
+      com.example.util.TimeIntegrityManager.elapsedClockProvider = { fakeElapsed }
+      android.provider.Settings.Global.putInt(context.contentResolver, android.provider.Settings.Global.AUTO_TIME, 1)
+      android.provider.Settings.Global.putInt(context.contentResolver, android.provider.Settings.Global.AUTO_TIME_ZONE, 1)
+      android.provider.Settings.Global.putInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, 40)
+      com.example.util.TimeIntegrityManager.init(context)
+      com.example.util.TimeIntegrityManager.resetTamperFlag(context)
+
+      // Clear prior Killswitch state
+      context.getSharedPreferences(com.example.util.KillswitchManager.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+      com.example.util.KillswitchManager.init(context)
+
+      val nightSchedule = com.example.util.KillswitchSchedule(
+        id = 0L,
+        name = "Overnight Lockdown",
+        startHour = 22,
+        startMinute = 30,
+        endHour = 6,
+        endMinute = 30,
+        daysOfWeek = setOf(java.util.Calendar.FRIDAY),
+        isEnabled = true
+      )
+
+      // Serialization round-trip via real org.json
+      val json = com.example.util.KillswitchManager.serializeSchedules(listOf(nightSchedule.copy(id = 77L)))
+      val parsed = com.example.util.KillswitchManager.parseSchedules(json)
+      assertEquals(1, parsed.size)
+      assertEquals("Overnight Lockdown", parsed.first().name)
+
+      // 1. Save overnight schedule -> should immediately engage at Friday 22:35 UTC until Saturday 06:30 UTC
+      com.example.util.KillswitchManager.saveSchedule(context, nightSchedule)
+      org.junit.Assert.assertTrue(com.example.util.KillswitchManager.isKillswitchActive(context))
+
+      val sat0630 = (cal.clone() as java.util.Calendar).apply {
+        add(java.util.Calendar.DAY_OF_YEAR, 1)
+        set(java.util.Calendar.HOUR_OF_DAY, 6)
+        set(java.util.Calendar.MINUTE, 30)
+      }.timeInMillis
+      assertEquals(sat0630, com.example.util.KillswitchManager.getKillswitchEndTime())
+
+      // 2. Overlap protection: start manual 30-min Killswitch (ends 23:05 < Sat 06:30) -> must keep LATER end (Sat 06:30)!
+      com.example.util.KillswitchManager.startKillswitch(context, 30)
+      assertEquals(sat0630, com.example.util.KillswitchManager.getKillswitchEndTime())
+
+      // 3. Take Window 0 break at 22:35 -> starts 10m break, marks Window 0 used
+      org.junit.Assert.assertTrue(com.example.util.KillswitchManager.startEmergencyBreak(context))
+      org.junit.Assert.assertTrue(com.example.util.KillswitchManager.isEmergencyBreakActive(context))
+      val statusDuringBreak = com.example.util.KillswitchManager.getBreakStatus(context)
+      assertEquals(6, statusDuringBreak.totalWindows)
+      assertEquals(0, statusDuringBreak.currentWindowIndex)
+      assertEquals(0, statusDuringBreak.lastUsedWindowIndex)
+
+      // 4. Advance 15 min -> break expired; simulate app restart (init) -> Window 0 remains used!
+      fakeWall += 15 * 60_000L
+      fakeElapsed += 15 * 60_000L
+      com.example.util.KillswitchManager.init(context)
+      org.junit.Assert.assertFalse(com.example.util.KillswitchManager.isEmergencyBreakActive(context))
+      org.junit.Assert.assertFalse(com.example.util.KillswitchManager.startEmergencyBreak(context))
+
+      // 5. Clock tamper immunity: user disables AUTO_TIME and sets clock back 4 hours to escape schedule -> STILL locked!
+      android.provider.Settings.Global.putInt(context.contentResolver, android.provider.Settings.Global.AUTO_TIME, 0)
+      fakeElapsed += 5_000L
+      fakeWall -= 4 * 60 * 60_000L
+      com.example.util.TimeIntegrityManager.onTimeChanged(context)
+      org.junit.Assert.assertTrue(com.example.util.KillswitchManager.isKillswitchActive(context))
+
+      // 6. Advance True Time into Window 1 (+85m) -> break becomes eligible again!
+      android.provider.Settings.Global.putInt(context.contentResolver, android.provider.Settings.Global.AUTO_TIME, 1)
+      fakeWall += (4 * 60 + 85) * 60_000L
+      fakeElapsed += 85 * 60_000L
+      com.example.util.TimeIntegrityManager.onTimeChanged(context)
+      org.junit.Assert.assertTrue(com.example.util.KillswitchManager.isKillswitchActive(context))
+      org.junit.Assert.assertTrue(com.example.util.KillswitchManager.startEmergencyBreak(context))
+      assertEquals(1, com.example.util.KillswitchManager.getBreakStatus(context).lastUsedWindowIndex)
+    } finally {
+      com.example.util.TimeIntegrityManager.wallClockProvider = { System.currentTimeMillis() }
+      com.example.util.TimeIntegrityManager.elapsedClockProvider = { android.os.SystemClock.elapsedRealtime() }
+      java.util.TimeZone.setDefault(originalTz)
+    }
+  }
 }

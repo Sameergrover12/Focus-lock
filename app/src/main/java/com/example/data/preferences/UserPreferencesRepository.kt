@@ -56,6 +56,7 @@ class UserPreferencesRepository(private val context: Context) {
         val CHEAT_PROTECTION_ENABLED = booleanPreferencesKey("cheat_protection_enabled")
         val CHEAT_PROTECTION_HASH = stringPreferencesKey("cheat_protection_hash")
         val CHEAT_PROTECTION_SALT = stringPreferencesKey("cheat_protection_salt")
+        val CHEAT_PROTECTION_PASSPHRASE_B64 = stringPreferencesKey("cheat_protection_passphrase_b64")
         val INVINCIBLE_MODE_ENABLED = booleanPreferencesKey("invincible_mode_enabled")
         val CLOCK_TAMPER_PROTECTION_ENABLED = booleanPreferencesKey("clock_tamper_protection_enabled")
         
@@ -154,6 +155,53 @@ class UserPreferencesRepository(private val context: Context) {
         } else {
             preferences[PreferencesKeys.CHEAT_PROTECTION_ENABLED] ?: false
         }
+    }
+
+    val savedCheatPassphrase: Flow<String?> = combine(context.dataStore.data, refreshTrigger) { preferences, _ ->
+        resolveSavedCheatPassphrase(preferences)
+    }
+
+    fun getSavedCheatPassphraseSync(): String? {
+        return resolveSavedCheatPassphrase(null)
+    }
+
+    private fun resolveSavedCheatPassphrase(preferences: Preferences?): String? {
+        val isEnabled = if (syncPrefs.contains("cheat_protection_enabled")) {
+            syncPrefs.getBoolean("cheat_protection_enabled", false)
+        } else {
+            preferences?.get(PreferencesKeys.CHEAT_PROTECTION_ENABLED) ?: false
+        }
+        if (!isEnabled) return null
+
+        val encoded = syncPrefs.getString("cheat_protection_passphrase_b64", null)
+            ?: preferences?.get(PreferencesKeys.CHEAT_PROTECTION_PASSPHRASE_B64)
+        if (!encoded.isNullOrBlank()) {
+            val decoded = decodePassphraseBase64(encoded)
+            if (!decoded.isNullOrEmpty()) {
+                return decoded
+            }
+        }
+
+        // Backward-compatible recovery for users who enabled Strict Mode on an older build
+        // where SettingsScreen also persisted the passphrase into cognitive_passphrase:
+        // only expose it if its salted SHA-256 matches the stored cheat_protection_hash.
+        val storedHash = syncPrefs.getString("cheat_protection_hash", null)
+            ?: preferences?.get(PreferencesKeys.CHEAT_PROTECTION_HASH)
+        val storedSalt = syncPrefs.getString("cheat_protection_salt", null)
+            ?: preferences?.get(PreferencesKeys.CHEAT_PROTECTION_SALT)
+        val candidateCognitive = syncPrefs.getString("cognitive_passphrase", null)
+            ?: preferences?.get(PreferencesKeys.COGNITIVE_PASSPHRASE)
+
+        if (!storedHash.isNullOrBlank() &&
+            !storedSalt.isNullOrBlank() &&
+            !candidateCognitive.isNullOrEmpty() &&
+            candidateCognitive.length in 600..1000 &&
+            hashPassphrase(candidateCognitive, storedSalt) == storedHash
+        ) {
+            return candidateCognitive
+        }
+
+        return null
     }
 
     fun isDeviceAdminActiveOnOS(): Boolean {
@@ -307,6 +355,7 @@ class UserPreferencesRepository(private val context: Context) {
                 preferences[PreferencesKeys.CHEAT_PROTECTION_ENABLED] = enabled
                 val hash = syncPrefs.getString("cheat_protection_hash", null)
                 val salt = syncPrefs.getString("cheat_protection_salt", null)
+                val encodedPass = syncPrefs.getString("cheat_protection_passphrase_b64", null)
                 if (hash != null && salt != null) {
                     preferences[PreferencesKeys.CHEAT_PROTECTION_HASH] = hash
                     preferences[PreferencesKeys.CHEAT_PROTECTION_SALT] = salt
@@ -314,10 +363,16 @@ class UserPreferencesRepository(private val context: Context) {
                     preferences.remove(PreferencesKeys.CHEAT_PROTECTION_HASH)
                     preferences.remove(PreferencesKeys.CHEAT_PROTECTION_SALT)
                 }
+                if (!encodedPass.isNullOrBlank()) {
+                    preferences[PreferencesKeys.CHEAT_PROTECTION_PASSPHRASE_B64] = encodedPass
+                } else {
+                    preferences.remove(PreferencesKeys.CHEAT_PROTECTION_PASSPHRASE_B64)
+                }
             } else {
                 preferences.remove(PreferencesKeys.CHEAT_PROTECTION_ENABLED)
                 preferences.remove(PreferencesKeys.CHEAT_PROTECTION_HASH)
                 preferences.remove(PreferencesKeys.CHEAT_PROTECTION_SALT)
+                preferences.remove(PreferencesKeys.CHEAT_PROTECTION_PASSPHRASE_B64)
             }
 
             val osAdminActive = isDeviceAdminActiveOnOS()
@@ -380,6 +435,7 @@ class UserPreferencesRepository(private val context: Context) {
             "cheat_protection_enabled" to (if (syncPrefs.contains("cheat_protection_enabled")) syncPrefs.getBoolean("cheat_protection_enabled", false) else (prefs[PreferencesKeys.CHEAT_PROTECTION_ENABLED] ?: false)),
             "cheat_protection_hash" to (syncPrefs.getString("cheat_protection_hash", null) ?: prefs[PreferencesKeys.CHEAT_PROTECTION_HASH]),
             "cheat_protection_salt" to (syncPrefs.getString("cheat_protection_salt", null) ?: prefs[PreferencesKeys.CHEAT_PROTECTION_SALT]),
+            "cheat_protection_passphrase_b64" to (syncPrefs.getString("cheat_protection_passphrase_b64", null) ?: prefs[PreferencesKeys.CHEAT_PROTECTION_PASSPHRASE_B64]),
             "invincible_mode_enabled" to (if (syncPrefs.contains("invincible_mode_enabled")) syncPrefs.getBoolean("invincible_mode_enabled", false) else (prefs[PreferencesKeys.INVINCIBLE_MODE_ENABLED] ?: false)),
             "clock_tamper_protection_enabled" to (if (syncPrefs.contains("clock_tamper_protection_enabled")) syncPrefs.getBoolean("clock_tamper_protection_enabled", true) else (prefs[PreferencesKeys.CLOCK_TAMPER_PROTECTION_ENABLED] ?: true)),
             "reclaimed_commitment" to (syncPrefs.getString("reclaimed_commitment", null) ?: prefs[PreferencesKeys.RECLAIMED_COMMITMENT] ?: "My Focus"),
@@ -421,6 +477,11 @@ class UserPreferencesRepository(private val context: Context) {
             } else {
                 editor.remove("cheat_protection_salt")
             }
+            if (prefs.has("cheat_protection_passphrase_b64") && !prefs.isNull("cheat_protection_passphrase_b64")) {
+                editor.putString("cheat_protection_passphrase_b64", prefs.getString("cheat_protection_passphrase_b64"))
+            } else {
+                editor.remove("cheat_protection_passphrase_b64")
+            }
         }
         val osAdminActive = isDeviceAdminActiveOnOS()
         if (!osAdminActive) {
@@ -445,7 +506,12 @@ class UserPreferencesRepository(private val context: Context) {
         syncDataStoreFromSharedPrefs()
     }
 
-    suspend fun restoreCheatProtection(enabled: Boolean, hash: String?, salt: String?) {
+    suspend fun restoreCheatProtection(
+        enabled: Boolean,
+        hash: String?,
+        salt: String?,
+        passphraseB64: String? = null
+    ) {
         syncPrefs.edit().apply {
             putBoolean("cheat_protection_enabled", enabled)
             if (hash != null && salt != null) {
@@ -454,6 +520,11 @@ class UserPreferencesRepository(private val context: Context) {
             } else {
                 remove("cheat_protection_hash")
                 remove("cheat_protection_salt")
+            }
+            if (!passphraseB64.isNullOrBlank()) {
+                putString("cheat_protection_passphrase_b64", passphraseB64)
+            } else {
+                remove("cheat_protection_passphrase_b64")
             }
             commit()
         }
@@ -465,6 +536,11 @@ class UserPreferencesRepository(private val context: Context) {
             } else {
                 preferences.remove(PreferencesKeys.CHEAT_PROTECTION_HASH)
                 preferences.remove(PreferencesKeys.CHEAT_PROTECTION_SALT)
+            }
+            if (!passphraseB64.isNullOrBlank()) {
+                preferences[PreferencesKeys.CHEAT_PROTECTION_PASSPHRASE_B64] = passphraseB64
+            } else {
+                preferences.remove(PreferencesKeys.CHEAT_PROTECTION_PASSPHRASE_B64)
             }
         }
         refreshTrigger.value += 1
@@ -624,16 +700,19 @@ class UserPreferencesRepository(private val context: Context) {
         }
         val salt = UUID.randomUUID().toString()
         val hash = hashPassphrase(passphrase, salt)
+        val encodedPassphrase = encodePassphraseBase64(passphrase)
         syncPrefs.edit().apply {
             putBoolean("cheat_protection_enabled", true)
             putString("cheat_protection_hash", hash)
             putString("cheat_protection_salt", salt)
+            putString("cheat_protection_passphrase_b64", encodedPassphrase)
             commit()
         }
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.CHEAT_PROTECTION_ENABLED] = true
             preferences[PreferencesKeys.CHEAT_PROTECTION_HASH] = hash
             preferences[PreferencesKeys.CHEAT_PROTECTION_SALT] = salt
+            preferences[PreferencesKeys.CHEAT_PROTECTION_PASSPHRASE_B64] = encodedPassphrase
         }
         refreshTrigger.value += 1
         return true
@@ -644,12 +723,14 @@ class UserPreferencesRepository(private val context: Context) {
             putBoolean("cheat_protection_enabled", false)
             remove("cheat_protection_hash")
             remove("cheat_protection_salt")
+            remove("cheat_protection_passphrase_b64")
             commit()
         }
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.CHEAT_PROTECTION_ENABLED] = false
             preferences.remove(PreferencesKeys.CHEAT_PROTECTION_HASH)
             preferences.remove(PreferencesKeys.CHEAT_PROTECTION_SALT)
+            preferences.remove(PreferencesKeys.CHEAT_PROTECTION_PASSPHRASE_B64)
         }
         refreshTrigger.value += 1
     }
@@ -671,6 +752,11 @@ class UserPreferencesRepository(private val context: Context) {
         }
         if (!isEnabled) return true
 
+        val savedText = resolveSavedCheatPassphrase(prefs)
+        if (!savedText.isNullOrEmpty()) {
+            return input == savedText
+        }
+
         val storedHash = syncPrefs.getString("cheat_protection_hash", null)
             ?: prefs[PreferencesKeys.CHEAT_PROTECTION_HASH] ?: return false
         val salt = syncPrefs.getString("cheat_protection_salt", null)
@@ -689,5 +775,15 @@ class UserPreferencesRepository(private val context: Context) {
         val md = MessageDigest.getInstance("SHA-256")
         val bytes = md.digest((salt + passphrase).toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    internal fun encodePassphraseBase64(passphrase: String): String {
+        return java.util.Base64.getEncoder().encodeToString(passphrase.toByteArray(Charsets.UTF_8))
+    }
+
+    internal fun decodePassphraseBase64(encoded: String): String? {
+        return runCatching {
+            String(java.util.Base64.getDecoder().decode(encoded), Charsets.UTF_8)
+        }.getOrNull()
     }
 }

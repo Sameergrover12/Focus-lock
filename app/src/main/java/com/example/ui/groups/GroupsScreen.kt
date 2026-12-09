@@ -121,6 +121,7 @@ fun GroupsScreen(
     val sessionGroups by viewModel.sessionGroups.collectAsStateWithLifecycle()
     val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
     val isCheatProtectionEnabled by viewModel.isCheatProtectionEnabled.collectAsStateWithLifecycle()
+    val savedCheatPassphrase by viewModel.savedCheatPassphrase.collectAsStateWithLifecycle()
     val isClockTampered by viewModel.isClockTampered.collectAsStateWithLifecycle()
 
     var groupToEditSchedule by remember { mutableStateOf<GroupWithAppDetails?>(null) }
@@ -136,7 +137,8 @@ fun GroupsScreen(
         CheatProtectionAuthDialog(
             action = action,
             onVerify = { viewModel.verifyCheatPassphrase(it) },
-            onDismiss = { pendingCheatAction = null }
+            onDismiss = { pendingCheatAction = null },
+            savedPassphrase = savedCheatPassphrase
         )
     }
 

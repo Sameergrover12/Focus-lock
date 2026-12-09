@@ -158,7 +158,7 @@ fun StrictModeActivationDialog(
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = "Strict Mode activates irreversible friction. To modify locked features, disable restrictions, or access emergency breaks, you will be required to type your exact reflective passphrase verbatim. If you forget it, there is no bypass or reset.",
+                            text = "Strict Mode activates high-friction discipline. To loosen or disable any locked restriction, your saved passphrase will be displayed in a small, non-copyable scrollable reference box and must be manually retyped verbatim character-for-character (copy/paste disabled).",
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             fontSize = 12.sp,
                             lineHeight = 18.sp,
@@ -260,7 +260,7 @@ fun StrictModeActivationDialog(
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = "Note: You must remember this exact phrase verbatim. You will not be asked to confirm it, and there is no bypass or reset.",
+                            text = "Note: Your saved passphrase will be shown in a small non-copyable reference box whenever you loosen a restriction—copy and paste are strictly disabled so you must transcribe it manually verbatim.",
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,

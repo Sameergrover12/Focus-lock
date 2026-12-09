@@ -91,6 +91,7 @@ fun DashboardScreen(
     val isMasterEnabled by viewModel.isMasterEnabled.collectAsStateWithLifecycle()
     val isBreakActive by viewModel.isEmergencyBreakActive.collectAsStateWithLifecycle()
     val isCheatProtectionEnabled by viewModel.isCheatProtectionEnabled.collectAsStateWithLifecycle()
+    val savedCheatPassphrase by viewModel.savedCheatPassphrase.collectAsStateWithLifecycle()
     val isClockTampered by viewModel.isClockTampered.collectAsStateWithLifecycle()
     val blockedApps by viewModel.blockedApps.collectAsStateWithLifecycle()
     val screenLimits by viewModel.screenTimeLimits.collectAsStateWithLifecycle()
@@ -135,7 +136,8 @@ fun DashboardScreen(
         CheatProtectionAuthDialog(
             action = action,
             onVerify = { viewModel.verifyCheatPassphrase(it) },
-            onDismiss = { pendingCheatAction = null }
+            onDismiss = { pendingCheatAction = null },
+            savedPassphrase = savedCheatPassphrase
         )
     }
 

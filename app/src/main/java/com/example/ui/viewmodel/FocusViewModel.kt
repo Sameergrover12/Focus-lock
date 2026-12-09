@@ -129,6 +129,12 @@ class FocusViewModel(
         initialValue = false
     )
 
+    val savedCheatPassphrase: StateFlow<String?> = preferencesRepository.savedCheatPassphrase.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = preferencesRepository.getSavedCheatPassphraseSync()
+    )
+
     val isInvincibleModeEnabled: StateFlow<Boolean> = preferencesRepository.isInvincibleModeEnabled.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
@@ -173,6 +179,10 @@ class FocusViewModel(
     val killswitchEndTime: StateFlow<Long> = com.example.util.KillswitchManager.killswitchEndTimeFlow
     val killswitchBreakEndTime: StateFlow<Long> = com.example.util.KillswitchManager.breakEndTimeFlow
     val isKillswitchBreakUsed: StateFlow<Boolean> = com.example.util.KillswitchManager.breakUsedFlow
+    val killswitchSchedules: StateFlow<List<com.example.util.KillswitchSchedule>> =
+        com.example.util.KillswitchManager.schedulesFlow
+    val killswitchBreakStatus: StateFlow<com.example.util.KillswitchBreakStatus> =
+        com.example.util.KillswitchManager.breakStatusFlow
 
     fun setReclaimedCommitment(commitment: String) {
         viewModelScope.launch {
@@ -232,6 +242,33 @@ class FocusViewModel(
 
     fun endKillswitchEmergencyBreakEarly() {
         com.example.util.KillswitchManager.endEmergencyBreakEarly(getApplication())
+    }
+
+    fun saveKillswitchSchedule(schedule: com.example.util.KillswitchSchedule) {
+        com.example.util.KillswitchManager.saveSchedule(getApplication(), schedule)
+    }
+
+    fun toggleKillswitchSchedule(scheduleId: Long, enabled: Boolean) {
+        com.example.util.KillswitchManager.toggleSchedule(getApplication(), scheduleId, enabled)
+    }
+
+    fun deleteKillswitchSchedule(scheduleId: Long) {
+        com.example.util.KillswitchManager.deleteSchedule(getApplication(), scheduleId)
+    }
+
+    fun isKillswitchScheduleChangeLoosening(
+        oldSchedule: com.example.util.KillswitchSchedule?,
+        newSchedule: com.example.util.KillswitchSchedule
+    ): Boolean {
+        val ctx = getApplication<FocusApplication>()
+        val now = com.example.util.TimeIntegrityManager.getTrustedCurrentTimeMillis(ctx)
+        val tz = com.example.util.TimeIntegrityManager.getTrueTimeZone(ctx)
+        return com.example.util.KillswitchManager.isScheduleChangeLoosening(
+            oldSchedule = oldSchedule,
+            newSchedule = newSchedule,
+            nowTrueMs = now,
+            timeZone = tz
+        )
     }
 
     fun setInvincibleModeEnabled(enabled: Boolean) {

@@ -99,6 +99,7 @@
             <intent-filter>
                 <action android:name="com.example.action.KILLSWITCH_BREAK_EXPIRED" />
                 <action android:name="com.example.action.KILLSWITCH_SESSION_EXPIRED" />
+                <action android:name="com.example.action.KILLSWITCH_SCHEDULE_START" />
             </intent-filter>
         </receiver>
 

@@ -216,6 +216,8 @@ class FocusForegroundService : Service() {
                 delay(1000) // Fast 1-second polling loop for reliable foreground monitoring
                 loopCounter++
                 checkMidnightReset()
+                com.example.util.KillswitchManager.isKillswitchActive(this@FocusForegroundService)
+                com.example.util.KillswitchManager.isEmergencyBreakActive(this@FocusForegroundService)
 
                 // Every 30 minutes (1800s), run a passive history sync (only uploads if data actually changed)
                 if (loopCounter % 1800 == 0) {

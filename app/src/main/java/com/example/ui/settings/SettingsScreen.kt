@@ -114,6 +114,7 @@ fun SettingsScreen(
     val secondaryPalette by viewModel.secondaryPalette.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val isCheatProtectionEnabled by viewModel.isCheatProtectionEnabled.collectAsStateWithLifecycle()
+    val savedCheatPassphrase by viewModel.savedCheatPassphrase.collectAsStateWithLifecycle()
     val isInvincibleModeEnabled by viewModel.isInvincibleModeEnabled.collectAsStateWithLifecycle()
     val isClockTampered by viewModel.isClockTampered.collectAsStateWithLifecycle()
     val cognitivePassphrase by viewModel.cognitivePassphrase.collectAsStateWithLifecycle()
@@ -364,7 +365,8 @@ fun SettingsScreen(
         CheatProtectionAuthDialog(
             action = action,
             onVerify = { viewModel.verifyCheatPassphrase(it) },
-            onDismiss = { pendingCheatAction = null }
+            onDismiss = { pendingCheatAction = null },
+            savedPassphrase = savedCheatPassphrase
         )
     }
 
@@ -796,7 +798,7 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(10.dp))
 
                     Text(
-                        text = "When active, any action that deletes a rule, increases/removes a screen-time limit, or pauses protection strictly requires typing a 600–1000 character passphrase.",
+                        text = "When active, any action that deletes a rule, increases/removes a limit, edits/deletes a schedule, or pauses protection displays your 600–1,000 character passphrase in a small non-copyable reference box to manually retype verbatim.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

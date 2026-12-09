@@ -1519,8 +1519,262 @@ class ExampleUnitTest {
         assertFalse(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("cheat_protection_enabled"))
         assertFalse(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("emergency_breaks_remaining"))
         assertFalse(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync("cognitive_passphrase"))
+        assertFalse(com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync(com.example.util.KillswitchManager.KEY_SCHEDULES_JSON))
+    }
+
+    @Test
+    fun testKillswitchOvernightScheduleAndSerialization() {
+        val tz = java.util.TimeZone.getTimeZone("UTC")
+        // Monday–Friday overnight lockdown: 22:30 -> 06:30 (8 hours = 480m)
+        val nightSchedule = com.example.util.KillswitchSchedule(
+            id = 101L,
+            name = "Sleep Lockdown",
+            startHour = 22,
+            startMinute = 30,
+            endHour = 6,
+            endMinute = 30,
+            daysOfWeek = setOf(
+                java.util.Calendar.MONDAY,
+                java.util.Calendar.TUESDAY,
+                java.util.Calendar.WEDNESDAY,
+                java.util.Calendar.THURSDAY,
+                java.util.Calendar.FRIDAY
+            ),
+            isEnabled = true,
+            createdAt = 123456L
+        )
+
+        assertTrue(com.example.util.KillswitchManager.isScheduleOvernight(22, 30, 6, 30))
+        assertFalse(com.example.util.KillswitchManager.isScheduleOvernight(9, 0, 17, 0))
+        assertEquals(480, com.example.util.KillswitchManager.computeScheduleDurationMinutes(nightSchedule))
+        assertEquals(6, com.example.util.KillswitchManager.computeBreakWindowsForDurationMinutes(480))
+
+        // 2026-12-11 is Friday; 2026-12-12 is Saturday (not selected)
+        // At Friday 23:00 UTC -> active (started Friday 22:30, ends Saturday 06:30)
+        val friday2300 = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 11, 23, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val activeFriNight = com.example.util.KillswitchManager.evaluateActiveScheduleWindows(
+            listOf(nightSchedule), friday2300, tz
+        )
+        assertEquals(1, activeFriNight.size)
+        assertEquals("2026-12-11", activeFriNight.first().startDateKey)
+
+        // At Saturday 02:15 UTC -> STILL active because yesterday (Friday) was selected!
+        val saturday0215 = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 12, 2, 15, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val activeSatMorning = com.example.util.KillswitchManager.evaluateActiveScheduleWindows(
+            listOf(nightSchedule), saturday0215, tz
+        )
+        assertEquals(1, activeSatMorning.size)
+        assertEquals("2026-12-11", activeSatMorning.first().startDateKey)
+
+        // At Saturday 06:30 UTC -> expired!
+        val saturday0630 = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 12, 6, 30, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        assertTrue(
+            com.example.util.KillswitchManager.evaluateActiveScheduleWindows(
+                listOf(nightSchedule), saturday0630, tz
+            ).isEmpty()
+        )
+
+        // At Saturday 23:00 UTC -> NOT active because Saturday is not selected!
+        val saturday2300 = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 12, 23, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        assertTrue(
+            com.example.util.KillswitchManager.evaluateActiveScheduleWindows(
+                listOf(nightSchedule), saturday2300, tz
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun testKillswitchFixed90MinuteWindowBreakMathUncappedAndContinuousBoundary() {
+        val windowMs = com.example.util.KillswitchManager.WINDOW_DURATION_MS // 90 min
+        val minuteMs = 60_000L
+        val start = 1_700_000_000_000L
+
+        // Verify uncapped totalWindows calculation across durations
+        assertEquals(1, com.example.util.KillswitchManager.computeBreakWindowsForDurationMinutes(15))
+        assertEquals(1, com.example.util.KillswitchManager.computeBreakWindowsForDurationMinutes(90))
+        assertEquals(2, com.example.util.KillswitchManager.computeBreakWindowsForDurationMinutes(91))
+        assertEquals(2, com.example.util.KillswitchManager.computeBreakWindowsForDurationMinutes(180))
+        assertEquals(3, com.example.util.KillswitchManager.computeBreakWindowsForDurationMinutes(181))
+        assertEquals(6, com.example.util.KillswitchManager.computeBreakWindowsForDurationMinutes(480)) // 8h = 6 windows
+        assertEquals(8, com.example.util.KillswitchManager.computeBreakWindowsForDurationMinutes(720)) // 12h = 8 windows
+
+        val end480 = start + (480 * minuteMs) // 8 hours -> 6 windows
+
+        // Window 0 (at 80m): eligible when lastUsedWindowIndex == -1
+        val statusAt80m = com.example.util.KillswitchManager.computeBreakStatus(
+            isActive = true,
+            isScheduled = true,
+            activeScheduleName = "Night",
+            sessionStartTrueTimeMs = start,
+            sessionEndTrueTimeMs = end480,
+            breakEndTrueTimeMs = 0L,
+            lastUsedWindowIndex = -1,
+            nowTrueTimeMs = start + (80 * minuteMs)
+        )
+        assertEquals(6, statusAt80m.totalWindows)
+        assertEquals(0, statusAt80m.currentWindowIndex)
+        assertTrue(statusAt80m.canStartBreakNow)
+
+        // User takes break [80m, 90m]. During break at 85m -> canStartBreakNow is false, isBreakActive is true
+        val statusDuringBreak = com.example.util.KillswitchManager.computeBreakStatus(
+            isActive = true,
+            isScheduled = true,
+            activeScheduleName = "Night",
+            sessionStartTrueTimeMs = start,
+            sessionEndTrueTimeMs = end480,
+            breakEndTrueTimeMs = start + windowMs,
+            lastUsedWindowIndex = 0,
+            nowTrueTimeMs = start + (85 * minuteMs)
+        )
+        assertTrue(statusDuringBreak.isBreakActive)
+        assertFalse(statusDuringBreak.canStartBreakNow)
+
+        // Exact continuous boundary at 90m: break just expired (now == breakEnd == 90m), entered Window 1 -> IMMEDIATELY eligible again!
+        val statusAtExact90m = com.example.util.KillswitchManager.computeBreakStatus(
+            isActive = true,
+            isScheduled = true,
+            activeScheduleName = "Night",
+            sessionStartTrueTimeMs = start,
+            sessionEndTrueTimeMs = end480,
+            breakEndTrueTimeMs = start + windowMs,
+            lastUsedWindowIndex = 0,
+            nowTrueTimeMs = start + windowMs
+        )
+        assertFalse(statusAtExact90m.isBreakActive)
+        assertEquals(1, statusAtExact90m.currentWindowIndex)
+        assertTrue("Continuous boundary break at exact 90m mark must be eligible", statusAtExact90m.canStartBreakNow)
+
+        // Non-stacking check: skipping Windows 0..3 does NOT grant >1 break in Window 4
+        val statusSkippedToWindow4Used = com.example.util.KillswitchManager.computeBreakStatus(
+            isActive = true,
+            isScheduled = false,
+            activeScheduleName = null,
+            sessionStartTrueTimeMs = start,
+            sessionEndTrueTimeMs = end480,
+            breakEndTrueTimeMs = 0L,
+            lastUsedWindowIndex = 4, // Took 1 break in window 4
+            nowTrueTimeMs = start + (4L * windowMs) + (15 * minuteMs)
+        )
+        assertEquals(4, statusSkippedToWindow4Used.currentWindowIndex)
+        assertFalse("Unused previous windows must not stack", statusSkippedToWindow4Used.canStartBreakNow)
+        assertTrue("Window 5 exists before 480m end", statusSkippedToWindow4Used.hasNextWindowBeforeEnd)
+
+        // Final window (Window 5 of 6, at 460m) used -> hasNextWindowBeforeEnd is false
+        val statusLastWindowUsed = com.example.util.KillswitchManager.computeBreakStatus(
+            isActive = true,
+            isScheduled = false,
+            activeScheduleName = null,
+            sessionStartTrueTimeMs = start,
+            sessionEndTrueTimeMs = end480,
+            breakEndTrueTimeMs = 0L,
+            lastUsedWindowIndex = 5,
+            nowTrueTimeMs = start + (460 * minuteMs)
+        )
+        assertEquals(5, statusLastWindowUsed.currentWindowIndex)
+        assertFalse(statusLastWindowUsed.canStartBreakNow)
+        assertFalse(statusLastWindowUsed.hasNextWindowBeforeEnd)
+    }
+
+    @Test
+    fun testKillswitchScheduleStrictModeLooseningDetection() {
+        val base = com.example.util.KillswitchSchedule(
+            id = 1L,
+            name = "Night",
+            startHour = 22,
+            startMinute = 0,
+            endHour = 6,
+            endMinute = 0,
+            daysOfWeek = setOf(2, 3, 4, 5, 6),
+            isEnabled = true
+        )
+
+        // Creating a new schedule -> NOT loosening
+        assertFalse(com.example.util.KillswitchManager.isScheduleChangeLoosening(null, base))
+
+        // Turning an enabled schedule ON -> NOT loosening
+        val disabled = base.copy(isEnabled = false)
+        assertFalse(com.example.util.KillswitchManager.isScheduleChangeLoosening(disabled, disabled.copy(isEnabled = true)))
+
+        // Adding a day or lengthening duration -> NOT loosening
+        assertFalse(com.example.util.KillswitchManager.isScheduleChangeLoosening(base, base.copy(daysOfWeek = setOf(2, 3, 4, 5, 6, 7))))
+        assertFalse(com.example.util.KillswitchManager.isScheduleChangeLoosening(base, base.copy(startHour = 21)))
+
+        // Toggling OFF -> LOOSENING
+        assertTrue(com.example.util.KillswitchManager.isScheduleChangeLoosening(base, base.copy(isEnabled = false)))
+
+        // Removing a day -> LOOSENING
+        assertTrue(com.example.util.KillswitchManager.isScheduleChangeLoosening(base, base.copy(daysOfWeek = setOf(2, 3, 4, 5))))
+
+        // Shortening duration (22:00-06:00 -> 23:00-06:00) -> LOOSENING
+        assertTrue(com.example.util.KillswitchManager.isScheduleChangeLoosening(base, base.copy(startHour = 23)))
+    }
+
+    @Test
+    fun testCheatProtectionAntiPasteDetection() {
+        // Normal single-character typing is allowed
+        assertFalse(com.example.ui.common.isBulkOrClipboardPaste("", "H", null))
+        assertFalse(com.example.ui.common.isBulkOrClipboardPaste("Hello", "Hello!", "some clipboard text"))
+
+        // Backspace / deletion / clearing is always allowed
+        assertFalse(com.example.ui.common.isBulkOrClipboardPaste("Hello world", "Hello worl", "Hello world"))
+        assertFalse(com.example.ui.common.isBulkOrClipboardPaste("Hello world", "", "Hello world"))
+
+        // Bulk insertion > 2 characters is blocked even if clipboard is null or empty
+        assertTrue(com.example.ui.common.isBulkOrClipboardPaste("", "abc", null))
+        assertTrue(com.example.ui.common.isBulkOrClipboardPaste("Hello ", "Hello world", ""))
+        assertTrue(com.example.ui.common.isBulkOrClipboardPaste("Focus", "Focus Lock Passphrase", null))
+
+        // 2-character paste matching clipboard (>= 2 chars) is blocked
+        assertTrue(com.example.ui.common.isBulkOrClipboardPaste("Hi", "Hiab", "ab"))
+        assertTrue(com.example.ui.common.isBulkOrClipboardPaste("", "ab", "ab"))
+
+        // 2-character fast typing NOT matching clipboard is allowed
+        assertFalse(com.example.ui.common.isBulkOrClipboardPaste("Hi", "Hixy", "different clipboard"))
+
+        // Single-character typing must NOT false-positive even if clipboard contains that 1 char
+        assertFalse(com.example.ui.common.isBulkOrClipboardPaste("abc", "abca", "a"))
+    }
+
+    @Test
+    fun testCheatProtectionPassphraseBackupInclusionAndBase64RoundTrip() {
+        val key = "cheat_protection_passphrase_b64"
+        assertFalse(
+            "Passphrase key must trigger immediate backup sync",
+            com.example.data.backup.BackupManager.shouldIgnorePreferenceKeyForImmediateSync(key)
+        )
+        assertFalse(
+            "Passphrase key must be included in cloud backups",
+            com.example.data.backup.BackupManager.shouldExcludePrefKeyFromCloudBackup(key)
+        )
+
+        // Verify exact UTF-8 Base64 round-trip for a 650+ char multiline/punctuated passphrase
+        val originalPassphrase = buildString {
+            repeat(10) { idx ->
+                append("Line ${idx + 1}: Stay focused, protect deep work — avoid impulse unlocks! ")
+            }
+            append("\nExact CASE, spacing, & symbols: 100% verbatim.")
+        }
+        assertTrue("Passphrase should be >= 600 chars", originalPassphrase.length >= 600)
+
+        val encoded = java.util.Base64.getEncoder()
+            .encodeToString(originalPassphrase.toByteArray(Charsets.UTF_8))
+        val decoded = String(java.util.Base64.getDecoder().decode(encoded), Charsets.UTF_8)
+        assertEquals(originalPassphrase, decoded)
     }
 }
+
 
 
 
